@@ -15,14 +15,16 @@ pub struct ContinueValue {
 }
 
 ///|
+#derive(Debug)
 pub struct FinishValue {
   value : Json
   arr_acc : JsonArray
   obj_acc : JsonObject
   rest : ArrayView[Char]
-} derive(Debug)
+}
 
 ///|
+#derive(Debug)
 enum Checkpoint {
   Value
   NumberI(Int32)
@@ -32,7 +34,7 @@ enum Checkpoint {
   ObjectValue(String)
   ObjectPush((Json, String))
   FloatError(ArrayView[Char], Int32)
-} derive(Debug)
+}
 
 ///|
 pub extend FinishValue with @debug.Debug::{to_repr}

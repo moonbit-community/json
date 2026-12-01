@@ -10,11 +10,12 @@ priv struct Context {
 }
 
 ///|
+#derive(Debug)
 enum Frame {
   Array(Array[Json])
   Map(Map[String, Json])
   Key(String)
-} derive(Debug)
+}
 
 ///|
 pub fn decode(input : String, decode? : &Decode) -> Json raise {
@@ -275,7 +276,7 @@ fn null(ctx : Context) -> Value raise {
 
 ///|
 fn string(ctx : Context, len : Int32) -> Value raise {
-  let builder = StringBuilder(size_hint=len)
+  let builder = StringBuilder(capacity=len)
   string_scan(ctx, len, builder)
 }
 

@@ -6,7 +6,7 @@ import {
 }
 
 // Values
-pub fn decode(String, decode? : &@lib.Decode) -> Json raise
+pub fn decode(String, decode? : &@lib.Decode) -> @moonbitlang/core/json.Json raise
 
 pub fn decode_continue(String, @lib.ContinueValue) -> @lib.Value raise
 
