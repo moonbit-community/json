@@ -3,50 +3,56 @@ package "jinser/json/lib"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
-pub fn decode(String, decode? : &Decode) -> Json raise
+pub fn decode(String, decode? : &Decode) -> @json.Json raise
 
 pub fn decode_continue(String, ContinueValue) -> Value raise
 
 pub fn decode_start(String, decode? : &Decode) -> Value raise
 
 // Errors
+#derive(@debug.Debug)
 pub suberror ParseError {
   ParseError(Reason)
-} derive(@debug.Debug)
+}
 pub fn ParseError::to_repr(Self) -> @debug.Repr
 
 // Types and methods
-type Checkpoint derive(@debug.Debug)
+#derive(@debug.Debug)
+type Checkpoint
 pub fn Checkpoint::to_repr(Self) -> @debug.Repr
 
 pub struct ContinueValue {
   rest : ArrayView[Char]
-  arr_acc : Array[Json]
-  obj_acc : Map[String, Json]
+  arr_acc : Array[@json.Json]
+  obj_acc : Map[String, @json.Json]
   stack : Array[Frame]
   decode : &Decode
   checkpoint : Checkpoint
 }
 
+#derive(@debug.Debug)
 pub struct FinishValue {
-  value : Json
-  arr_acc : Array[Json]
-  obj_acc : Map[String, Json]
+  value : @json.Json
+  arr_acc : Array[@json.Json]
+  obj_acc : Map[String, @json.Json]
   rest : ArrayView[Char]
-} derive(@debug.Debug)
+}
 pub fn FinishValue::to_repr(Self) -> @debug.Repr
 
-type Frame derive(@debug.Debug)
+#derive(@debug.Debug)
+type Frame
 pub fn Frame::to_repr(Self) -> @debug.Repr
 
+#derive(@debug.Debug)
 pub enum Reason {
   InvalidByte(Int32, Char)
   UnexpectedEnd(Checkpoint)
   UnexpectedSequence(Array[Char], Int32)
-} derive(@debug.Debug)
+}
 pub fn Reason::to_repr(Self) -> @debug.Repr
 
 pub enum Value {
@@ -55,18 +61,18 @@ pub enum Value {
 }
 
 // Type aliases
-pub type JsonArray = Array[Json]
+pub type JsonArray = Array[@json.Json]
 
-pub type JsonObject = Map[String, Json]
+pub type JsonObject = Map[String, @json.Json]
 
 // Traits
 pub trait Decode {
-  fn array_start(Self, Array[Json]) -> Array[Json]
-  fn array_push(Self, Json, Array[Json]) -> Array[Json]
-  fn array_finish(Self, Array[Json], Array[Json]) -> (Array[Json], Array[Json])
-  fn object_start(Self, Map[String, Json]) -> Map[String, Json]
-  fn object_push(Self, String, Json, Map[String, Json]) -> Map[String, Json]
-  fn object_finish(Self, Map[String, Json], Map[String, Json]) -> (Map[String, Json], Map[String, Json])
+  fn array_start(Self, Array[@json.Json]) -> Array[@json.Json]
+  fn array_push(Self, @json.Json, Array[@json.Json]) -> Array[@json.Json]
+  fn array_finish(Self, Array[@json.Json], Array[@json.Json]) -> (Array[@json.Json], Array[@json.Json])
+  fn object_start(Self, Map[String, @json.Json]) -> Map[String, @json.Json]
+  fn object_push(Self, String, @json.Json, Map[String, @json.Json]) -> Map[String, @json.Json]
+  fn object_finish(Self, Map[String, @json.Json], Map[String, @json.Json]) -> (Map[String, @json.Json], Map[String, @json.Json])
   fn double(Self, ArrayView[Char]) -> Double raise
   fn integer(Self, ArrayView[Char]) -> Int32 raise
   fn string(Self, String) -> String
