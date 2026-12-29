@@ -1,0 +1,565 @@
+----
+import {
+  "moonbitlang/core/argparse",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/crypto/sha256",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+let upstream_repo = "https://github.com/nst/JSONTestSuite"
+
+///|
+let upstream_commit = "1ef36fa01286573e846ac449e8683f8833c5b26a"
+
+///|
+let default_upstream = "/tmp/json-testsuite-1ef36fa"
+
+///|
+let default_test_dir = "src/tests"
+
+///|
+let max_literal_chunk = 96
+
+///|
+enum Category {
+  Accept
+  Reject
+  AcceptOrReject
+}
+
+///|
+fn Category::policy(self : Category) -> String {
+  match self {
+    Accept => "Accept"
+    Reject => "Reject"
+    AcceptOrReject => "AcceptOrReject"
+  }
+}
+
+///|
+enum Support {
+  Utf8Text
+  ByteOnly(String)
+  Stress(String)
+}
+
+///|
+struct Case {
+  filename : String
+  category : Category
+  raw : Bytes
+  support : Support
+  text : String?
+}
+
+///|
+fn Case::name(self : Case) -> String {
+  match self.filename.strip_suffix(".json") {
+    Some(stem) => stem.to_owned()
+    None => self.filename
+  }
+}
+
+///|
+fn Case::source_url(self : Case) -> String {
+  "\{upstream_repo}/blob/\{upstream_commit}/test_parsing/\{self.filename}"
+}
+
+///|
+struct Config {
+  upstream : String
+  out_dir : String
+  skip_commit_check : Bool
+}
+
+///|
+async fn[T] die(message : String) -> T {
+  @stdio.stderr.write(@utf8.encode(message + "\n")) catch {
+    _ => ()
+  }
+  @env.exit(1)
+}
+
+///|
+async fn parse_args() -> Config {
+  let cmd = @argparse.Command(
+    "update_json_testsuite",
+    about="Generate MoonBit tests from nst/JSONTestSuite test_parsing files.",
+    options=[
+      @argparse.OptionArg(
+        "upstream",
+        long="upstream",
+        default_values=[default_upstream],
+        about="Path to a JSONTestSuite checkout at the pinned commit.",
+      ),
+      @argparse.OptionArg(
+        "out_dir",
+        long="out-dir",
+        default_values=[default_test_dir],
+        about="Directory for generated MoonBit test files.",
+      ),
+    ],
+    flags=[
+      @argparse.FlagArg(
+        "skip_commit_check",
+        long="skip-commit-check",
+        about="Allow generating from a non-git source tree.",
+      ),
+    ],
+  )
+  let matches = cmd.parse() catch { err => die(err.to_string()) }
+  let upstream = match matches.values.get("upstream") {
+    Some([value, ..]) => value
+    _ => default_upstream
+  }
+  let out_dir = match matches.values.get("out_dir") {
+    Some([value, ..]) => value
+    _ => default_test_dir
+  }
+  let skip_commit_check = matches.flags
+    .get("skip_commit_check")
+    .unwrap_or(false)
+  { upstream, out_dir, skip_commit_check, }
+}
+
+///|
+async fn verify_upstream_commit(upstream : String, skip~ : Bool) -> Unit {
+  if skip {
+    return
+  }
+  let result = @process.run(
+    "git",
+    ["-C", upstream, "rev-parse", "HEAD"],
+    stdout=Collect,
+    stderr=Discard,
+    accepted_exit_code=code => code == 0,
+  ) catch {
+    _ =>
+      die(
+        "failed to read git commit from \{upstream}; pass --skip-commit-check only for a verified source archive",
+      )
+  }
+  let actual = (result.stdout_text() catch {
+      _ =>
+        die(
+          "failed to read git commit from \{upstream}; pass --skip-commit-check only for a verified source archive",
+        )
+    })
+    .trim()
+    .to_owned()
+  if actual != upstream_commit {
+    die(
+      "wrong JSONTestSuite commit: expected \{upstream_commit}, got \{actual}",
+    )
+  }
+}
+
+///|
+fn classify(filename : String, raw : Bytes) -> (Support, String?) {
+  let lower = filename.to_lower()
+  if lower.contains("100000") ||
+    lower.contains("500_nested") ||
+    raw.length() > 50_000 {
+    return (Stress("large_or_deep_input"), None)
+  }
+  if lower.contains("utf16") ||
+    lower.contains("utf-16") ||
+    raw is [0xff, 0xfe, ..] ||
+    raw is [0xfe, 0xff, ..] {
+    return (ByteOnly("utf16_input"), None)
+  }
+  let text = @utf8.decode(raw) catch {
+    _ => return (ByteOnly("invalid_utf8"), None)
+  }
+  (Utf8Text, Some(text))
+}
+
+///|
+async fn read_cases(upstream : String) -> Array[Case] {
+  let parsing_dir = (@path.Path(upstream) / @path.Path("test_parsing")).to_string()
+  let entries = if @fs.exists(parsing_dir) {
+    @fs.readdir(parsing_dir) catch {
+      _ => []
+    }
+  } else {
+    []
+  }
+  let filenames : Array[String] = []
+  for entry in entries {
+    if entry.has_suffix(".json") {
+      filenames.push(entry)
+    }
+  }
+  filenames.sort_by(String::lexical_compare)
+  if filenames.is_empty() {
+    die("no JSONTestSuite files found in \{parsing_dir}")
+  }
+  let cases : Array[Case] = []
+  let bad_prefixes : Array[String] = []
+  for filename in filenames {
+    let full_path = (@path.Path(parsing_dir) / @path.Path(filename)).to_string()
+    let raw = @fs.read_binary(full_path)
+    let (support, text) = classify(filename, raw)
+    let category = match filename.get_char(0) {
+      Some('y') => Accept
+      Some('n') => Reject
+      Some('i') => AcceptOrReject
+      _ => {
+        bad_prefixes.push(filename)
+        Accept
+      }
+    }
+    cases.push({ filename, category, raw, support, text, })
+  }
+  if !bad_prefixes.is_empty() {
+    let joined = bad_prefixes.join(", ")
+    die("unexpected JSONTestSuite prefixes: \{joined}")
+  }
+  cases
+}
+
+///|
+fn header(filename : String) -> Array[String] {
+  [
+    "// Generated by tools/update_json_testsuite.mbtx; do not edit by hand.",
+    "// Source: \{upstream_repo}/tree/\{upstream_commit}/test_parsing",
+    "// Upstream license: MIT License, Copyright (c) 2016 Nicolas Seriot.",
+    "// File: \{filename}",
+    "",
+  ]
+}
+
+///|
+fn moon_escape_char(ch : Char) -> String {
+  match ch {
+    '\\' => "\\\\"
+    '"' => "\\\""
+    '\n' => "\\n"
+    '\r' => "\\r"
+    '\t' => "\\t"
+    '\b' => "\\b"
+    '\u{0c}' => "\\u{0c}"
+    _ => {
+      let codepoint = ch.to_int()
+      if codepoint < 0x20 || codepoint == 0x7F || codepoint >= 0x80 {
+        let hex = codepoint.to_string(radix=16)
+        "\\u{\{hex}}"
+      } else {
+        ch.to_string()
+      }
+    }
+  }
+}
+
+///|
+fn moon_string_expr_lines(
+  text : String,
+  prefix~ : String,
+  continuation_indent~ : String,
+  trailing~ : String = "",
+) -> Array[String] {
+  let chunks : Array[String] = []
+  let current = StringBuilder()
+  let mut current_len = 0
+  for ch in text {
+    let escaped = moon_escape_char(ch)
+    let escaped_len = escaped.length()
+    if current_len > 0 && current_len + escaped_len > max_literal_chunk {
+      chunks.push(current.to_string())
+      current.reset()
+      current.write_string(escaped)
+      current_len = escaped_len
+    } else {
+      current.write_string(escaped)
+      current_len += escaped_len
+    }
+  }
+  chunks.push(current.to_string())
+  let lines : Array[String] = []
+  let last = chunks.length() - 1
+  for index, chunk in chunks {
+    let line_prefix = if index == 0 { prefix } else { continuation_indent }
+    let line_suffix = if index == last { trailing } else { " +" }
+    lines.push("\{line_prefix}\"\{chunk}\"\{line_suffix}")
+  }
+  lines
+}
+
+///|
+struct Counts {
+  y : Int32
+  n : Int32
+  i : Int32
+  utf8_text : Int32
+  byte_only : Int32
+  stress : Int32
+}
+
+///|
+fn count_cases(cases : Array[Case]) -> Counts {
+  let mut y = 0
+  let mut n = 0
+  let mut i = 0
+  let mut utf8_text = 0
+  let mut byte_only = 0
+  let mut stress = 0
+  for item in cases {
+    match item.category {
+      Accept => y += 1
+      Reject => n += 1
+      AcceptOrReject => i += 1
+    }
+    match item.support {
+      Utf8Text => utf8_text += 1
+      ByteOnly(_) => byte_only += 1
+      Stress(_) => stress += 1
+    }
+  }
+  { y, n, i, utf8_text, byte_only, stress, }
+}
+
+///|
+async fn write_manifest(path : String, cases : Array[Case]) -> Unit {
+  let lines = header("json_testsuite_manifest.mbt")
+  lines.push("// Unsupported or separated cases:")
+  lines.push("// | filename | support | reason |")
+  lines.push("// | --- | --- | --- |")
+  for item in cases {
+    match item.support {
+      Utf8Text => ()
+      ByteOnly(reason) =>
+        lines.push("// | \{item.filename} | byte_only | \{reason} |")
+      Stress(reason) =>
+        lines.push("// | \{item.filename} | stress | \{reason} |")
+    }
+  }
+  lines.push("")
+  lines.push("///|")
+  lines.push("priv enum JsonTestSuiteCategory {")
+  lines.push("  Accept")
+  lines.push("  Reject")
+  lines.push("  AcceptOrReject")
+  lines.push("}")
+  lines.push("")
+  lines.push("///|")
+  lines.push("priv enum JsonTestSuiteSupport {")
+  lines.push("  Utf8Text")
+  lines.push("  ByteOnly(String)")
+  lines.push("  Stress(String)")
+  lines.push("}")
+  lines.push("")
+  lines.push("///|")
+  lines.push("priv struct JsonTestSuiteCase {")
+  lines.push("  filename : String")
+  lines.push("  category : JsonTestSuiteCategory")
+  lines.push("  byte_length : Int32")
+  lines.push("  sha256 : String")
+  lines.push("  source_url : String")
+  lines.push("  support : JsonTestSuiteSupport")
+  lines.push("  payload_base64 : String")
+  lines.push("}")
+  lines.push("")
+  lines.push("///|")
+  lines.push("let json_testsuite_upstream_commit = \"\{upstream_commit}\"")
+  lines.push("")
+  lines.push("///|")
+  lines.push("let json_testsuite_cases : Array[JsonTestSuiteCase] = [")
+  for item in cases {
+    let support_expr = match item.support {
+      Utf8Text => "JsonTestSuiteSupport::Utf8Text"
+      ByteOnly(reason) => "JsonTestSuiteSupport::ByteOnly(\"\{reason}\")"
+      Stress(reason) => "JsonTestSuiteSupport::Stress(\"\{reason}\")"
+    }
+    let sha = @hex.encode(@sha256.sum256(item.raw))
+    let payload_b64 = @base64.encode(item.raw)
+    let payload_expr = moon_string_expr_lines(
+      payload_b64,
+      prefix="    payload_base64: ",
+      continuation_indent="    ",
+      trailing=",",
+    )
+    lines.push("  JsonTestSuiteCase::{")
+    lines.push("    filename: \"\{item.filename}\",")
+    lines.push(
+      "    category: JsonTestSuiteCategory::\{item.category.policy()},",
+    )
+    lines.push("    byte_length: \{item.raw.length()},")
+    lines.push("    sha256: \"\{sha}\",")
+    lines.push("    source_url: \"\{item.source_url()}\",")
+    lines.push("    support: \{support_expr},")
+    for line in payload_expr {
+      lines.push(line)
+    }
+    lines.push("  },")
+  }
+  let counts = count_cases(cases)
+  lines.push("]")
+  lines.push("")
+  lines.push("///|")
+  lines.push("test \"json_testsuite manifest metadata\" {")
+  lines.push("  assert_eq(")
+  lines.push("    json_testsuite_upstream_commit, \"\{upstream_commit}\",")
+  lines.push("  )")
+  lines.push("  assert_eq(json_testsuite_cases.length(), \{cases.length()})")
+  lines.push("  let mut accepts = 0")
+  lines.push("  let mut rejects = 0")
+  lines.push("  let mut accept_or_rejects = 0")
+  lines.push("  let mut utf8_text = 0")
+  lines.push("  let mut byte_only = 0")
+  lines.push("  let mut stress = 0")
+  lines.push("  for case in json_testsuite_cases {")
+  lines.push("    ignore(case.filename)")
+  lines.push("    ignore(case.byte_length)")
+  lines.push("    ignore(case.sha256)")
+  lines.push("    ignore(case.source_url)")
+  lines.push("    ignore(case.payload_base64)")
+  lines.push("    match case.category {")
+  lines.push("      JsonTestSuiteCategory::Accept => accepts += 1")
+  lines.push("      JsonTestSuiteCategory::Reject => rejects += 1")
+  lines.push(
+    "      JsonTestSuiteCategory::AcceptOrReject => accept_or_rejects += 1",
+  )
+  lines.push("    }")
+  lines.push("    match case.support {")
+  lines.push("      JsonTestSuiteSupport::Utf8Text => utf8_text += 1")
+  lines.push("      JsonTestSuiteSupport::ByteOnly(reason) => {")
+  lines.push("        ignore(reason)")
+  lines.push("        byte_only += 1")
+  lines.push("      }")
+  lines.push("      JsonTestSuiteSupport::Stress(reason) => {")
+  lines.push("        ignore(reason)")
+  lines.push("        stress += 1")
+  lines.push("      }")
+  lines.push("    }")
+  lines.push("  }")
+  lines.push("  assert_eq(accepts, \{counts.y})")
+  lines.push("  assert_eq(rejects, \{counts.n})")
+  lines.push("  assert_eq(accept_or_rejects, \{counts.i})")
+  lines.push("  assert_eq(utf8_text, \{counts.utf8_text})")
+  lines.push("  assert_eq(byte_only, \{counts.byte_only})")
+  lines.push("  assert_eq(stress, \{counts.stress})")
+  lines.push("}")
+  lines.push("")
+  @fs.write_text(path, lines.join("\n"), create_mode=CreateOrTruncate)
+}
+
+///|
+async fn write_tests(
+  path : String,
+  filename : String,
+  cases : Array[Case],
+  helper : String,
+) -> Unit {
+  let lines = header(filename)
+  for item in cases {
+    guard item.text is Some(text) else { continue }
+    lines.push("///|")
+    lines.push("test \"json_testsuite \{item.name()}\" {")
+    let expr_lines = moon_string_expr_lines(
+      text,
+      prefix="  let input = ",
+      continuation_indent="    ",
+    )
+    for line in expr_lines {
+      lines.push(line)
+    }
+    lines.push("  \{helper}(\"\{item.filename}\", input)")
+    lines.push("}")
+    lines.push("")
+  }
+  @fs.write_text(path, lines.join("\n"), create_mode=CreateOrTruncate)
+}
+
+///|
+fn print_summary(cases : Array[Case]) -> Unit {
+  println(
+    "generated from \{cases.length()} JSONTestSuite cases at \{upstream_commit}",
+  )
+  let mut y_total = 0
+  let mut y_active = 0
+  let mut n_total = 0
+  let mut n_active = 0
+  let mut i_total = 0
+  let mut i_active = 0
+  let mut byte_only = 0
+  let mut stress = 0
+  for item in cases {
+    let is_active = item.support is Utf8Text
+    match item.category {
+      Accept => {
+        y_total += 1
+        if is_active {
+          y_active += 1
+        }
+      }
+      Reject => {
+        n_total += 1
+        if is_active {
+          n_active += 1
+        }
+      }
+      AcceptOrReject => {
+        i_total += 1
+        if is_active {
+          i_active += 1
+        }
+      }
+    }
+    match item.support {
+      Utf8Text => ()
+      ByteOnly(_) => byte_only += 1
+      Stress(_) => stress += 1
+    }
+  }
+  println("y: \{y_active} active / \{y_total} total")
+  println("n: \{n_active} active / \{n_total} total")
+  println("i: \{i_active} active / \{i_total} total")
+  println("byte_only: \{byte_only}")
+  println("stress: \{stress}")
+}
+
+///|
+fn main {
+  let config = parse_args()
+  verify_upstream_commit(config.upstream, skip=config.skip_commit_check)
+  let cases = read_cases(config.upstream)
+  @fs.mkdir(config.out_dir, recursive=true, allow_existing=true)
+  let out_path = @path.Path(config.out_dir)
+  write_manifest(
+    (out_path / @path.Path("json_testsuite_manifest.mbt")).to_string(),
+    cases,
+  )
+  let y_cases = cases.filter(c => c.category is Accept && c.support is Utf8Text)
+  let n_cases = cases.filter(c => c.category is Reject && c.support is Utf8Text)
+  let i_cases = cases.filter(c => {
+    c.category is AcceptOrReject && c.support is Utf8Text
+  })
+  write_tests(
+    (out_path / @path.Path("json_testsuite_y_test.mbt")).to_string(),
+    "json_testsuite_y_test.mbt",
+    y_cases,
+    "expect_accept",
+  )
+  write_tests(
+    (out_path / @path.Path("json_testsuite_n_test.mbt")).to_string(),
+    "json_testsuite_n_test.mbt",
+    n_cases,
+    "expect_reject",
+  )
+  write_tests(
+    (out_path / @path.Path("json_testsuite_i_test.mbt")).to_string(),
+    "json_testsuite_i_test.mbt",
+    i_cases,
+    "expect_accept_or_reject",
+  )
+  print_summary(cases)
+}
